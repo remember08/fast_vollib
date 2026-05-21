@@ -35,7 +35,7 @@ def fast_black(
 ):
     flag = preprocess_flags(flag)
     F, K, t, r, sigma, flag = maybe_format_data_and_broadcast(F, K, t, r, sigma, flag, dtype=dtype)
-    validate_data(F, K, t, r, sigma)
+    # validate_data(F, K, t, r, sigma)
     backend_name = get_backend(backend)
     values = backends.get_module(backend_name).price_black(flag, F, K, t, r, sigma)
     return _finalize(values, return_as, "Price", backend_name, return_native)
