@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from scipy.special import ndtr
 
 from . import backends
 from .config import get_backend
@@ -192,3 +193,175 @@ def price_dataframe(
     if inplace:
         return None
     return output
+
+
+# ---------------------------------------------------------------------------
+# Optimized Black-76 IV + Greeks — bypasses all validation/broadcast/backend dispatch
+# ---------------------------------------------------------------------------
+
+_SQRT2PI_INV = (2.0 * 3.141592653589793) ** -0.5
+_HALLEY_ITERS = 8
+_BISECT_ITERS = 30
+_IV_LO = 1e-8
+_IV_HI = 10.0
+
+
+def _norm_pdf(x: np.ndarray) -> np.ndarray:
+    return np.exp(-0.5 * x * x) * _SQRT2PI_INV
+
+
+def _black76_price_vec(
+    is_call: np.ndarray,
+    disc: float,
+    F: float,
+    K: np.ndarray,
+    sigma: np.ndarray,
+    sqrt_t: float,
+    log_fk: np.ndarray,
+    t: float,
+) -> np.ndarray:
+    """Black-76 price from sigma, with pre-computed invariants."""
+    vol_term = np.maximum(sigma * sqrt_t, 1e-32)
+    d1 = (log_fk + 0.5 * sigma * sigma * t) / vol_term
+    d2 = d1 - sigma * sqrt_t
+    cdf_d1 = ndtr(d1)
+    cdf_d2 = ndtr(d2)
+    discounted_spot = F * disc
+    discounted_strike = K * disc
+    call = discounted_spot * cdf_d1 - discounted_strike * cdf_d2
+    put = discounted_strike * (1.0 - cdf_d2) - discounted_spot * (1.0 - cdf_d1)
+    return np.where(is_call, call, put)
+
+
+def calc_iv_greeks_black(
+    is_call: np.ndarray,
+    F: float,
+    K: np.ndarray,
+    t: float,
+    r: float,
+    mid: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Optimized Black-76 implied volatility + Greeks.
+
+    Bypasses all DataFrame construction, validation, broadcasting,
+    preprocessing, and backend dispatch.  Model=Black-76, backend=numpy.
+
+    Parameters
+    ----------
+    is_call : np.ndarray[bool], 1-D
+        Pre-computed ``flag == 'C'``.
+    F : float
+        Underlying futures price (scalar).
+    K : np.ndarray[float], 1-D
+        Strike prices.
+    t : float
+        Annualized time to expiration (scalar).
+    r : float
+        Risk-free rate (scalar).
+    mid : np.ndarray[float], 1-D
+        Mid prices for each option, same length as K.
+
+    Returns
+    -------
+    implied, delta, gamma, theta, rho, vega : tuple of np.ndarray
+        All 1-D float64, same length as K.
+    """
+    if t <= 0:
+        n = len(K)
+        nan_arr = np.full(n, np.nan, dtype=np.float64)
+        return nan_arr, nan_arr, nan_arr, nan_arr, nan_arr, nan_arr
+
+    disc = float(np.exp(-r * t))
+    sqrt_t = float(np.sqrt(t))
+    log_fk = np.log(max(F, 1e-32) / np.maximum(K, 1e-32))
+
+    # ---- implied volatility (Halley + bisection) ----
+    # Brenner-Subrahmanyam ATM seed, floored at 0.30
+    approx = mid / max(F * sqrt_t, 1e-12) * np.sqrt(2.0 * np.pi)
+    sigma = np.clip(approx, 0.30, 5.0)
+
+    ds = F * disc   # discounted spot (scalar)
+    dk = K * disc   # discounted strike (array)
+    half_t = 0.5 * t
+
+    for _ in range(_HALLEY_ITERS):
+        vol_term = np.maximum(sigma * sqrt_t, 1e-32)
+        d1 = (log_fk + half_t * sigma * sigma) / vol_term
+        d2 = d1 - sigma * sqrt_t
+
+        cdf_d1 = ndtr(d1)
+        cdf_d2 = ndtr(d2)
+        call = ds * cdf_d1 - dk * cdf_d2
+        put = dk * (1.0 - cdf_d2) - ds * (1.0 - cdf_d1)
+        px = np.where(is_call, call, put)
+
+        vega_raw = ds * _norm_pdf(d1) * sqrt_t
+        residual = px - mid
+        safe_vega = np.where(vega_raw > 1e-14, vega_raw, np.inf)
+        newton_step = residual / safe_vega
+        safe_sigma = np.where(sigma > 1e-8, sigma, np.inf)
+        denom = 1.0 - newton_step * d1 * d2 / safe_sigma
+        denom = np.where(np.abs(denom) > 0.05, denom, np.sign(denom + 1e-15) * 0.05)
+        sigma = np.clip(sigma - newton_step / denom, _IV_LO, _IV_HI)
+
+    # Bisection fallback
+    px_final = _black76_price_vec(is_call, disc, F, K, sigma, sqrt_t, log_fk, t)
+    underflow_stuck = (px_final == 0.0) & (mid > 0.0)
+    not_converged = (np.abs(px_final - mid) > 1e-6) | underflow_stuck
+
+    if np.any(not_converged):
+        sigma_lo = np.where(not_converged, _IV_LO, sigma)
+        sigma_hi = np.where(not_converged, _IV_HI, sigma)
+        for _ in range(_BISECT_ITERS):
+            sigma_mid = 0.5 * (sigma_lo + sigma_hi)
+            px_mid = _black76_price_vec(is_call, disc, F, K, sigma_mid, sqrt_t, log_fk, t)
+            mid_res = px_mid - mid
+            sigma_lo = np.where(not_converged & (mid_res < 0), sigma_mid, sigma_lo)
+            sigma_hi = np.where(not_converged & (mid_res >= 0), sigma_mid, sigma_hi)
+        sigma = np.where(not_converged, 0.5 * (sigma_lo + sigma_hi), sigma)
+
+    # NaN-out invalid entries
+    implied = sigma.copy()
+    invalid = np.isnan(mid) | (mid <= 0.0)
+    implied[invalid] = np.nan
+
+    # ---- Greeks (Black-76) ----
+    # Recompute d1/d2 with final sigma
+    vol_term = np.maximum(sigma * sqrt_t, 1e-32)
+    d1 = (log_fk + half_t * sigma * sigma) / vol_term
+    d2 = d1 - sigma * sqrt_t
+
+    pdf = _norm_pdf(d1)
+    cdf_d1 = ndtr(d1)
+    cdf_d2 = ndtr(d2)
+
+    # delta: disc * N(d1) for calls, disc * (N(d1)-1) for puts
+    delta = disc * np.where(is_call, cdf_d1, cdf_d1 - 1.0)
+
+    # gamma: disc * pdf / (F * sigma * sqrt_t)
+    gamma = disc * pdf / (max(F, 1e-32) * np.maximum(sigma, 1e-32) * sqrt_t)
+
+    # vega: F * disc * pdf * sqrt_t * 0.01 (1% move convention)
+    vega = ds * pdf * sqrt_t * 0.01
+
+    # theta (1/365 scale)
+    cdf_nd2 = 1.0 - cdf_d2
+    cdf_nd1 = 1.0 - cdf_d1
+    common_theta = -(ds * pdf * sigma) / (2.0 * sqrt_t)
+    theta_call = (common_theta - r * dk * cdf_d2 + r * ds * cdf_d1) / 365.0
+    theta_put = (common_theta + r * dk * cdf_nd2 - r * ds * cdf_nd1) / 365.0
+    theta = np.where(is_call, theta_call, theta_put)
+
+    # rho (0.01 scale)
+    rho_call = K * t * disc * cdf_d2 * 0.01
+    rho_put = -K * t * disc * cdf_nd2 * 0.01
+    rho = np.where(is_call, rho_call, rho_put)
+
+    # NaN-out greeks where IV is NaN
+    delta[invalid] = np.nan
+    gamma[invalid] = np.nan
+    theta[invalid] = np.nan
+    rho[invalid] = np.nan
+    vega[invalid] = np.nan
+
+    return implied, delta, gamma, theta, rho, vega

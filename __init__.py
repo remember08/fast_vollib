@@ -1,4 +1,4 @@
-from .api import get_all_greeks, price_dataframe
+from .api import calc_iv_greeks_black, get_all_greeks, price_dataframe
 from .compat.py_vollib_vectorized import patch_py_vollib, patch_py_vollib_vectorized
 from .config import get_backend, set_backend
 from .greeks import (
