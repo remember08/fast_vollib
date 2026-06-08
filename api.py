@@ -322,7 +322,8 @@ def calc_iv_greeks_black(
 
     # NaN-out invalid entries
     implied = sigma.copy()
-    invalid = np.isnan(mid) | (mid <= 0.0)
+    intrinsic = disc * np.where(is_call, np.maximum(0.0, F - K), np.maximum(0.0, K - F))
+    invalid = np.isnan(mid) | (mid <= 0.0) | (mid <= intrinsic)
     implied[invalid] = np.nan
 
     # ---- Greeks (Black-76) ----
